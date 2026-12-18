@@ -1,0 +1,14 @@
+# Secrets & local config
+.env
+settings.json
+
+# Generated research data
+results/
+uploads/
+
+# Python caches / environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
