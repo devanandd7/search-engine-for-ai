@@ -12,3 +12,6 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+
+# Social media drafts (local only)
+social-posts.md
