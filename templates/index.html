@@ -46,6 +46,7 @@
     padding: 18px 14px 14px; overflow-y: auto;
     transition: transform 0.22s ease;
   }
+  .sidebar.closed { transform: translateX(-100%); }
   .sidebar-overlay {
     position: fixed; inset: 0; background: rgba(15, 23, 42, 0.35);
     z-index: 25; backdrop-filter: blur(1px);
@@ -61,7 +62,7 @@
   }
   .side-title-main { font-weight: 700; font-size: 15.5px; letter-spacing: -0.01em; }
   .side-sub { color: var(--muted); font-size: 11.5px; }
-  .mobile-only { display: none; }
+  .mobile-only { display: none !important; }
 
   .new-search {
     display: flex; align-items: center; justify-content: center; gap: 8px;
@@ -151,8 +152,17 @@
   }
 
   /* ---------- Main ---------- */
-  .main { margin-left: var(--sidebar-w); padding: 34px 24px 70px; min-height: 100vh; }
+  .main { margin-left: var(--sidebar-w); padding: 34px 24px 70px; min-height: 100vh; transition: margin-left 0.22s ease; }
+  body.sidebar-collapsed .main { margin-left: 0; }
   .top-mobile { display: none; }
+  .sidebar-dock {
+    position: fixed; top: 14px; left: 14px; z-index: 14;
+    width: 42px; height: 42px; background: #fff;
+    border: 1px solid var(--border); box-shadow: var(--shadow-sm); display: none;
+  }
+  @media (min-width: 961px) {
+    body.sidebar-collapsed .sidebar-dock { display: grid; }
+  }
   .hero { text-align: center; max-width: 860px; margin: 0 auto 22px; }
   .hero-logo {
     width: 54px; height: 54px; border-radius: 16px; margin: 0 auto 12px;
@@ -339,7 +349,8 @@
   @media (max-width: 960px) {
     .sidebar { transform: translateX(-100%); box-shadow: 0 0 40px rgba(15, 23, 42, 0.2); }
     .sidebar.open { transform: translateX(0); }
-    .mobile-only { display: grid; }
+    .sidebar.closed { transform: translateX(-100%); }
+    .mobile-only { display: grid !important; }
     .main { margin-left: 0; padding: 10px 14px 60px; }
     .top-mobile {
       display: flex; align-items: center; gap: 8px; margin-bottom: 14px;
@@ -369,7 +380,7 @@
         <div class="side-sub">AI research cockpit</div>
       </div>
     </div>
-    <button id="closeSidebar" class="icon-btn mobile-only" type="button" aria-label="Close sidebar">✕</button>
+    <button id="closeSidebar" class="icon-btn" type="button" title="Close sidebar" aria-label="Close sidebar">✕</button>
   </div>
 
   <button id="newSearchBtn" class="new-search" type="button">+ New research</button>
@@ -409,6 +420,7 @@
 </aside>
 
 <main class="main">
+  <button id="openSidebarDock" class="icon-btn sidebar-dock" type="button" title="Open sidebar" aria-label="Open sidebar">☰</button>
   <div class="top-mobile">
     <button id="openSidebar" class="icon-btn" type="button" aria-label="Open sidebar">☰</button>
     <span class="mobile-brand">Research Engine</span>
@@ -629,15 +641,30 @@ __MARKDOWN_JS__
   });
 
   // ---------- Sidebar ----------
+  function isMobileView() {
+    return window.matchMedia && window.matchMedia('(max-width: 960px)').matches;
+  }
   function openSidebar() {
-    $('sidebar').classList.add('open');
-    $('sidebarOverlay').classList.remove('hidden');
+    var sidebar = $('sidebar');
+    sidebar.classList.remove('closed');
+    document.body.classList.remove('sidebar-collapsed');
+    if (isMobileView()) {
+      sidebar.classList.add('open');
+      $('sidebarOverlay').classList.remove('hidden');
+    } else {
+      sidebar.classList.remove('open');
+      $('sidebarOverlay').classList.add('hidden');
+    }
   }
   function closeSidebar() {
-    $('sidebar').classList.remove('open');
+    var sidebar = $('sidebar');
+    sidebar.classList.remove('open');
+    sidebar.classList.add('closed');
+    document.body.classList.add('sidebar-collapsed');
     $('sidebarOverlay').classList.add('hidden');
   }
   $('openSidebar').addEventListener('click', openSidebar);
+  $('openSidebarDock').addEventListener('click', openSidebar);
   $('closeSidebar').addEventListener('click', closeSidebar);
   $('sidebarOverlay').addEventListener('click', closeSidebar);
   $('newSearchBtn').addEventListener('click', function () {
@@ -645,7 +672,7 @@ __MARKDOWN_JS__
     $('clearQueryBtn').classList.add('hidden');
     $('result').classList.add('hidden');
     hideError();
-    closeSidebar();
+    if (isMobileView()) closeSidebar();
     $('query').focus();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
