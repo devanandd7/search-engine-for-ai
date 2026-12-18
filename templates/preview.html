@@ -1,0 +1,203 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research Preview</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --accent: #4f46e5;
+    --accent-dark: #4338ca;
+    --accent-soft: #eef2ff;
+    --radius: 16px;
+    --shadow: 0 6px 24px rgba(15, 23, 42, 0.07);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+    background:
+      radial-gradient(900px 400px at 10% -10%, #e0e7ff 0%, transparent 60%),
+      radial-gradient(800px 400px at 100% 0%, #ccfbf1 0%, transparent 55%),
+      var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.6;
+  }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(255, 255, 255, 0.9);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 960px; margin: 0 auto; padding: 10px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 11px; flex: 0 0 auto;
+    background: linear-gradient(135deg, #4f46e5, #0ea5e9);
+    color: #fff; font-weight: 800; font-size: 18px;
+    display: grid; place-items: center;
+    box-shadow: 0 6px 16px rgba(79, 70, 229, 0.3);
+  }
+  .brand-title { font-weight: 700; font-size: 15px; line-height: 1.2; }
+  .brand-file {
+    font-size: 12px; color: var(--muted);
+    font-family: ui-monospace, Consolas, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46vw;
+  }
+  .top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pbtn {
+    display: inline-block; text-decoration: none; cursor: pointer;
+    font: inherit; font-weight: 600; font-size: 13px;
+    padding: 8px 13px; border-radius: 10px;
+    border: 1px solid #c7d2fe; background: var(--accent-soft); color: var(--accent-dark);
+  }
+  .pbtn:hover { background: #e0e7ff; }
+  .pbtn.primary { border-color: transparent; background: linear-gradient(135deg, var(--accent), #6366f1); color: #fff; }
+
+  .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 70px; }
+  .toc-card, .doc-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  .toc-card { padding: 12px 18px; margin-bottom: 16px; }
+  .toc-card summary {
+    cursor: pointer; font-weight: 700; font-size: 13px;
+    color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .toc-list { display: flex; flex-direction: column; gap: 3px; margin-top: 10px; }
+  .toc-list a {
+    text-decoration: none; color: #334155; padding: 3px 0;
+    border-radius: 6px; font-size: 13.5px;
+  }
+  .toc-list a:hover { color: var(--accent-dark); }
+  .toc-list a.toc-h2 { font-weight: 600; }
+  .toc-list a.toc-h3 { padding-left: 16px; color: var(--muted); }
+
+  .doc-card { padding: 28px 32px 36px; }
+  .md-body { font-size: 15px; overflow-wrap: anywhere; }
+  .md-body h1 { font-size: 28px; margin: 0 0 4px; letter-spacing: -0.02em; line-height: 1.25; }
+  .md-body h2 {
+    font-size: 20px; margin: 32px 0 14px; padding-bottom: 8px;
+    border-bottom: 2px solid var(--border);
+  }
+  .md-body h3 {
+    font-size: 16px; margin: 28px 0 10px; padding: 11px 14px;
+    background: var(--accent-soft); border-left: 4px solid var(--accent);
+    border-radius: 8px; word-break: break-word; line-height: 1.4;
+  }
+  .md-body h4 {
+    font-size: 12.5px; margin: 18px 0 6px; color: var(--accent-dark);
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .md-body p { margin: 9px 0; line-height: 1.75; }
+  .md-body a { color: var(--accent-dark); word-break: break-all; }
+  .md-body img {
+    border-radius: 10px; border: 1px solid var(--border);
+    background: #f8fafc; transition: transform 0.12s;
+  }
+  .md-body a.img-link:hover img { transform: scale(1.02); }
+  .md-body figure { display: inline-block; margin: 0 12px 12px 0; vertical-align: top; }
+  .md-body figure img { max-height: 190px; max-width: 280px; object-fit: cover; display: block; }
+  .md-body li img { max-height: 100px; max-width: 170px; object-fit: cover; vertical-align: middle; margin: 4px 0; display: block; }
+  .md-body ul, .md-body ol { margin: 8px 0; padding-left: 24px; }
+  .md-body li { margin: 6px 0; line-height: 1.65; }
+  .md-body blockquote {
+    margin: 12px 0; padding: 10px 16px; border-left: 4px solid #94a3b8;
+    background: #f8fafc; border-radius: 0 8px 8px 0; color: #334155;
+  }
+  .md-body blockquote p { margin: 4px 0; }
+  .md-body code {
+    background: #eef2ff; color: #3730a3; padding: 1px 5px;
+    border-radius: 5px; font-size: 0.9em;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+  .md-body pre {
+    background: #0f172a; color: #e2e8f0; padding: 16px;
+    border-radius: 10px; overflow: auto; font-size: 13px;
+  }
+  .md-body pre code { background: transparent; color: inherit; padding: 0; }
+  .md-body hr { border: none; border-top: 1px solid var(--border); margin: 22px 0; }
+  .md-body em { color: var(--muted); }
+  .md-body .img-link { display: inline-block; }
+  .md-body .table-wrap { overflow-x: auto; margin: 14px 0; }
+  .md-body table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  .md-body th, .md-body td { border: 1px solid var(--border); padding: 8px 11px; text-align: left; vertical-align: top; }
+  .md-body thead th { background: #f1f5f9; font-weight: 600; }
+  .hidden { display: none !important; }
+
+  @media (max-width: 640px) {
+    .doc-card { padding: 18px 15px 26px; }
+    .md-body h1 { font-size: 23px; }
+    .brand-file { max-width: 60vw; }
+  }
+  @media print {
+    body { background: #fff; }
+    .topbar, .toc-card { display: none; }
+    .wrap { max-width: none; padding: 0; }
+    .doc-card { border: none; box-shadow: none; padding: 0; }
+    .md-body a { color: inherit; text-decoration: none; }
+  }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="logo">R</div>
+      <div>
+        <div class="brand-title">Research Preview</div>
+        <div class="brand-file">__FILENAME__</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <a class="pbtn" href="/">← Back to GUI</a>
+      <button class="pbtn primary" type="button" onclick="window.print()">Print / Save PDF</button>
+    </div>
+  </div>
+</div>
+<div class="wrap">
+  <details id="tocCard" class="toc-card" open>
+    <summary>Contents</summary>
+    <nav id="tocList" class="toc-list"></nav>
+  </details>
+  <article id="content" class="md-body doc-card"></article>
+</div>
+<script>
+__MARKDOWN_JS__
+(function () {
+  'use strict';
+  var md = __MARKDOWN_DATA__;
+  var content = document.getElementById('content');
+  content.innerHTML = renderMarkdown(md);
+
+  var headings = content.querySelectorAll('h2, h3');
+  var tocList = document.getElementById('tocList');
+  for (var i = 0; i < headings.length; i++) {
+    var h = headings[i];
+    var id = 'sec-' + i;
+    h.id = id;
+    var a = document.createElement('a');
+    a.href = '#' + id;
+    a.textContent = h.textContent;
+    a.className = h.tagName === 'H3' ? 'toc-h3' : 'toc-h2';
+    tocList.appendChild(a);
+  }
+  if (!headings.length) {
+    document.getElementById('tocCard').classList.add('hidden');
+  }
+
+  var h1 = content.querySelector('h1');
+  document.title = (h1 ? h1.textContent : __TITLE_JSON__) + ' - Research Preview';
+})();
+</script>
+</body>
+</html>

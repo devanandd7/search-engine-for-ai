@@ -185,11 +185,21 @@ def list_saved_results(limit: int = 40) -> list[dict]:
                 title = first_line[2:].strip()
         except (OSError, IndexError):
             pass
+        mode = "search"
+        json_path = md_path.with_suffix(".json")
+        try:
+            if json_path.is_file() and json_path.stat().st_size <= 400_000:
+                meta = json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("source_mode"):
+                    mode = str(meta["source_mode"])
+        except (OSError, json.JSONDecodeError):
+            pass
         items.append(
             {
                 "name": md_path.name,
                 "title": title,
-                "has_json": md_path.with_suffix(".json").exists(),
+                "has_json": json_path.exists(),
+                "mode": mode,
                 "modified": time.strftime(
                     "%Y-%m-%d %H:%M:%S", time.localtime(md_path.stat().st_mtime)
                 ),
@@ -304,10 +314,41 @@ def _save_direct_result(
     }
 
 
-# ---------------------------------------------------------------- Groq AI analysis
+# ---------------------------------------------------------------- AI providers (Groq / Gemini / DeepSeek / custom)
 
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+AI_PROVIDERS = {
+    "groq": {
+        "label": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "openai/gpt-oss-120b",
+        "models": [
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+        ],
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    "custom": {
+        "label": "OpenAI-compatible (custom)",
+        "base_url": "",
+        "default_model": "",
+        "models": [],
+    },
+}
+
+SETTINGS_FILE = BASE_DIR / "settings.json"
 
 
 def _load_env_file() -> dict:
@@ -326,22 +367,122 @@ def _load_env_file() -> dict:
     return values
 
 
-def _get_groq_key() -> str:
-    env_values = _load_env_file()
-    # User ke .env me typo 'QROQ_API_KEY' bhi ho sakta hai - dono support hain.
-    for name in ("GROQ_API_KEY", "QROQ_API_KEY"):
-        if env_values.get(name):
-            return env_values[name]
-    return os.environ.get("GROQ_API_KEY", "") or os.environ.get("QROQ_API_KEY", "")
+def _load_settings_file() -> dict:
+    try:
+        if SETTINGS_FILE.is_file():
+            parsed = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
 
 
-def _get_groq_model() -> str:
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "•" * len(key)
+    return key[:4] + "•" * 6 + key[-4:]
+
+
+def _provider_config(provider: str) -> dict:
+    """Saved settings + .env/env fallback merged for one provider."""
+    provider = provider if provider in AI_PROVIDERS else "groq"
+    spec = AI_PROVIDERS[provider]
     env_values = _load_env_file()
-    return (
-        env_values.get("GROQ_MODEL")
-        or os.environ.get("GROQ_MODEL")
-        or DEFAULT_GROQ_MODEL
+    stored_all = _load_settings_file()
+    stored = (stored_all.get("providers") or {}).get(provider) or {}
+
+    if provider == "groq":
+        key_names = ("GROQ_API_KEY", "QROQ_API_KEY")
+        model_names = ("GROQ_MODEL",)
+        base_names = ("GROQ_BASE_URL", "AI_BASE_URL")
+    elif provider == "gemini":
+        key_names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        model_names = ("GEMINI_MODEL",)
+        base_names = ("GEMINI_BASE_URL",)
+    elif provider == "deepseek":
+        key_names = ("DEEPSEEK_API_KEY",)
+        model_names = ("DEEPSEEK_MODEL",)
+        base_names = ("DEEPSEEK_BASE_URL",)
+    else:
+        key_names = ("CUSTOM_API_KEY", "OPENAI_API_KEY", "API_KEY")
+        model_names = ("CUSTOM_MODEL", "OPENAI_MODEL", "AI_MODEL")
+        base_names = ("CUSTOM_BASE_URL", "OPENAI_BASE_URL", "AI_BASE_URL")
+
+    def pick(field: str, env_names: tuple, default: str = "") -> str:
+        val = stored.get(field)
+        if val not in (None, ""):
+            return str(val).strip()
+        for name in env_names:
+            found = env_values.get(name) or os.environ.get(name)
+            if found:
+                return str(found).strip()
+        return default
+
+    return {
+        "provider": provider,
+        "label": spec["label"],
+        "api_key": pick("api_key", key_names),
+        "model": pick("model", model_names, spec["default_model"]),
+        "base_url": pick("base_url", base_names, spec["base_url"]),
+    }
+
+
+def _get_ai_config() -> dict:
+    stored_all = _load_settings_file()
+    provider = str(stored_all.get("provider") or "groq").strip().lower()
+    if provider not in AI_PROVIDERS:
+        provider = "groq"
+    return _provider_config(provider)
+
+
+def _settings_summary() -> dict:
+    stored_all = _load_settings_file()
+    provider = str(stored_all.get("provider") or "groq").strip().lower()
+    if provider not in AI_PROVIDERS:
+        provider = "groq"
+    providers = {}
+    for name, spec in AI_PROVIDERS.items():
+        cfg = _provider_config(name)
+        providers[name] = {
+            "label": spec["label"],
+            "default_model": spec["default_model"],
+            "models": spec["models"],
+            "default_base_url": spec["base_url"],
+            "model": cfg["model"],
+            "base_url": cfg["base_url"],
+            "has_key": bool(cfg["api_key"]),
+            "api_key_masked": _mask_key(cfg["api_key"]),
+        }
+    return {"provider": provider, "providers": providers}
+
+
+def _save_settings_payload(payload: dict) -> dict:
+    provider = str(payload.get("provider") or "").strip().lower()
+    if provider not in AI_PROVIDERS:
+        raise ValueError("Unknown AI provider.")
+    stored = _load_settings_file()
+    providers = stored.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+    existing = providers.get(provider)
+    entry = dict(existing) if isinstance(existing, dict) else {}
+    if "model" in payload:
+        entry["model"] = str(payload.get("model") or "").strip()
+    if "base_url" in payload:
+        entry["base_url"] = str(payload.get("base_url") or "").strip()
+    new_key = str(payload.get("api_key") or "").strip()
+    if new_key:
+        entry["api_key"] = new_key
+    providers[provider] = entry
+    stored["provider"] = provider
+    stored["providers"] = providers
+    SETTINGS_FILE.write_text(
+        json.dumps(stored, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    return _settings_summary()
 
 
 GROQ_FINAL_SYSTEM = (
@@ -372,28 +513,59 @@ ANALYSIS_CHUNK_OVERLAP = 400
 ANALYSIS_MAP_WORKERS = 3
 
 
-def _groq_chat(
+def _chat_endpoint(base_url: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("Base URL set nahi hai (AI Settings me daalo).")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+
+def _extract_chat_text(choice: dict) -> str:
+    content = (choice.get("message") or {}).get("content")
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get("text", "")))
+            else:
+                parts.append(str(part))
+        return "".join(parts).strip()
+    return str(content or "").strip()
+
+
+def _ai_chat(
     messages: list[dict],
     max_completion_tokens: int = 2048,
     reasoning_effort: str = "medium",
     temperature: float = 0.3,
     timeout: float = 90.0,
+    config: dict | None = None,
 ) -> tuple[str, str]:
-    key = _get_groq_key()
+    cfg = config or _get_ai_config()
+    provider = cfg.get("provider") or "groq"
+    label = cfg.get("label") or provider
+    key = (cfg.get("api_key") or "").strip()
+    model = (cfg.get("model") or "").strip()
+    base_url = (cfg.get("base_url") or "").strip()
     if not key:
         raise RuntimeError(
-            "Groq API key nahi mili. .env me GROQ_API_KEY (ya QROQ_API_KEY) daalo."
+            f"{label} API key nahi mili. Sidebar me AI Settings se key save karo."
         )
-    model = _get_groq_model()
+    if not model:
+        raise RuntimeError("Model set nahi hai (AI Settings me daalo).")
+    endpoint = _chat_endpoint(base_url)
     payload = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "top_p": 1,
         "max_completion_tokens": max_completion_tokens,
-        "reasoning_effort": reasoning_effort,
         "stream": False,
     }
+    if provider == "groq" and "gpt-oss" in model.lower() and reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
@@ -402,16 +574,24 @@ def _groq_chat(
     for attempt in range(3):
         try:
             resp = httpx.post(
-                GROQ_API_URL, headers=headers, json=payload, timeout=timeout
+                endpoint, headers=headers, json=payload, timeout=timeout
             )
         except Exception as exc:  # noqa: BLE001
-            last_error = RuntimeError(f"Groq API request failed: {exc}")
+            last_error = RuntimeError(f"{label} API request failed: {exc}")
             time.sleep(1.5 * (attempt + 1))
+            continue
+
+        if (
+            resp.status_code == 400
+            and "reasoning_effort" in payload
+            and "reasoning_effort" in resp.text.lower()
+        ):
+            payload.pop("reasoning_effort", None)
             continue
 
         if resp.status_code == 429 or resp.status_code >= 500:
             last_error = RuntimeError(
-                f"Groq API error {resp.status_code}: {resp.text[:160]}"
+                f"{label} API error {resp.status_code}: {resp.text[:160]}"
             )
             time.sleep(2.0 * (attempt + 1))
             continue
@@ -422,17 +602,17 @@ def _groq_chat(
                 message = (resp.json().get("error") or {}).get("message") or message
             except Exception:
                 pass
-            raise RuntimeError(f"Groq API error {resp.status_code}: {message}")
+            raise RuntimeError(f"{label} API error {resp.status_code}: {message}")
 
         body = resp.json()
         choice = (body.get("choices") or [{}])[0]
-        text = ((choice.get("message") or {}).get("content") or "").strip()
+        text = _extract_chat_text(choice)
         if not text:
-            last_error = RuntimeError("Groq se empty response mila.")
+            last_error = RuntimeError(f"{label} se empty response mila.")
             time.sleep(1.0)
             continue
         return text, body.get("model") or model
-    raise last_error or RuntimeError("Groq API failed")
+    raise last_error or RuntimeError(f"{label} API failed")
 
 
 def _prepare_analysis_input(
@@ -522,13 +702,14 @@ def _split_text_chunks(text: str, chunk_chars: int, overlap: int = 0) -> list[st
     return chunks
 
 
-def analyze_with_groq(
+def analyze_with_ai(
     query: str, data: dict, full_text: str | None = None
 ) -> dict:
-    """Groq se analysis; long content/transcript ke liye chunked map-reduce."""
-    if not _get_groq_key():
+    """Configured AI provider se analysis; long content ke liye chunked map-reduce."""
+    cfg = _get_ai_config()
+    if not cfg.get("api_key"):
         raise RuntimeError(
-            "Groq API key nahi mili. .env me GROQ_API_KEY (ya QROQ_API_KEY) daalo."
+            f"{cfg.get('label')} API key nahi mili. Sidebar me AI Settings se key save karo."
         )
     source_text, meta = _prepare_analysis_input(query, data, full_text)
     if not source_text:
@@ -547,10 +728,15 @@ def analyze_with_groq(
                 ),
             },
         ]
-        text, model = _groq_chat(
+        text, model = _ai_chat(
             messages, max_completion_tokens=2048, reasoning_effort="medium"
         )
-        return {"analysis": text, "model": model, "chunks": 1}
+        return {
+            "analysis": text,
+            "model": model,
+            "provider": cfg.get("label") or cfg.get("provider"),
+            "chunks": 1,
+        }
 
     # Long content/file/transcript: chunk -> map notes -> reduce -> final report
     chunks = _split_text_chunks(
@@ -570,7 +756,7 @@ def analyze_with_groq(
             },
         ]
         try:
-            note, _ = _groq_chat(
+            note, _ = _ai_chat(
                 messages,
                 max_completion_tokens=900,
                 reasoning_effort="low",
@@ -620,7 +806,7 @@ def analyze_with_groq(
                     "content": f"User query: {query}\n\nNotes batch {bidx}:\n\n{batch}",
                 },
             ]
-            text, _ = _groq_chat(
+            text, _ = _ai_chat(
                 messages,
                 max_completion_tokens=1200,
                 reasoning_effort="low",
@@ -642,10 +828,15 @@ def analyze_with_groq(
         {"role": "system", "content": GROQ_FINAL_SYSTEM},
         {"role": "user", "content": final_user},
     ]
-    text, model = _groq_chat(
+    text, model = _ai_chat(
         messages, max_completion_tokens=2048, reasoning_effort="medium"
     )
-    return {"analysis": text, "model": model, "chunks": total}
+    return {
+        "analysis": text,
+        "model": model,
+        "provider": cfg.get("label") or cfg.get("provider"),
+        "chunks": total,
+    }
 
 
 # ---------------------------------------------------------------- server
@@ -702,13 +893,22 @@ class ResearchHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/results":
             self._send_json(200, {"results": list_saved_results()})
+        elif path == "/api/settings":
+            self._send_json(200, _settings_summary())
         elif path.startswith("/preview/"):
             self._serve_preview(unquote(path[len("/preview/"):]))
         else:
             self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):  # noqa: N802
-        if self.path not in ("/api/search", "/api/analyze", "/api/url", "/api/files"):
+        if self.path not in (
+            "/api/search",
+            "/api/analyze",
+            "/api/url",
+            "/api/files",
+            "/api/settings",
+            "/api/settings/test",
+        ):
             self._send_json(404, {"error": "Not found"})
             return
 
@@ -732,6 +932,10 @@ class ResearchHandler(BaseHTTPRequestHandler):
             self._handle_url(payload)
         elif self.path == "/api/files":
             self._handle_files(payload)
+        elif self.path == "/api/settings":
+            self._handle_settings(payload)
+        elif self.path == "/api/settings/test":
+            self._handle_settings_test(payload)
         else:
             self._handle_search(payload)
 
@@ -798,7 +1002,7 @@ class ResearchHandler(BaseHTTPRequestHandler):
         except OSError:
             full_text = ""
         try:
-            result = analyze_with_groq(query, data, full_text=full_text)
+            result = analyze_with_ai(query, data, full_text=full_text)
         except Exception as exc:  # noqa: BLE001
             self._send_json(502, {"error": str(exc)})
             return
@@ -806,9 +1010,11 @@ class ResearchHandler(BaseHTTPRequestHandler):
         ai_body = result["analysis"]
         chunks = result.get("chunks") or 1
         chunk_note = f" · Chunks: {chunks}" if chunks > 1 else ""
+        provider_note = f"{result.get('provider')} · " if result.get("provider") else ""
         ai_md = (
             f"# AI Analysis: {query}\n\n"
-            f"_Model: {result['model']} · Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}{chunk_note}_\n\n"
+            f"_{provider_note}Model: {result['model']} · Generated: "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')}{chunk_note}_\n\n"
             f"{ai_body}\n"
         )
         ai_path = target.with_name(target.stem + "-ai.md")
@@ -964,6 +1170,40 @@ class ResearchHandler(BaseHTTPRequestHandler):
             return
         saved["errors"] = errors
         self._send_json(200, saved)
+
+    def _handle_settings(self, payload: dict) -> None:
+        try:
+            summary = _save_settings_payload(payload)
+        except (ValueError, OSError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(200, summary)
+
+    def _handle_settings_test(self, payload: dict) -> None:
+        provider = str(payload.get("provider") or "").strip().lower()
+        try:
+            cfg = (
+                _provider_config(provider)
+                if provider in AI_PROVIDERS
+                else _get_ai_config()
+            )
+            if payload.get("model"):
+                cfg["model"] = str(payload["model"]).strip()
+            if payload.get("base_url"):
+                cfg["base_url"] = str(payload["base_url"]).strip()
+            if payload.get("api_key"):
+                cfg["api_key"] = str(payload["api_key"]).strip()
+            text, model = _ai_chat(
+                [{"role": "user", "content": "Reply with exactly: OK"}],
+                max_completion_tokens=300,
+                reasoning_effort="low",
+                temperature=0,
+                timeout=30.0,
+                config=cfg,
+            )
+            self._send_json(200, {"ok": True, "model": model, "reply": text[:60]})
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(400, {"error": str(exc)})
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -1145,900 +1385,16 @@ MARKDOWN_JS = r"""
   }
 """
 
-INDEX_HTML = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Research Engine GUI</title>
-<style>
-  :root {
-    --bg: #f1f5f9;
-    --card: #ffffff;
-    --text: #0f172a;
-    --muted: #64748b;
-    --border: #e2e8f0;
-    --accent: #4f46e5;
-    --accent-dark: #4338ca;
-    --accent-soft: #eef2ff;
-    --good: #059669;
-    --bad: #dc2626;
-    --radius: 16px;
-    --shadow: 0 6px 24px rgba(15, 23, 42, 0.07);
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; }
-  body {
-    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
-    background:
-      radial-gradient(900px 400px at 10% -10%, #e0e7ff 0%, transparent 60%),
-      radial-gradient(800px 400px at 100% 0%, #ccfbf1 0%, transparent 55%),
-      var(--bg);
-    color: var(--text);
-    min-height: 100vh;
-    line-height: 1.5;
-  }
-  .app { max-width: 1020px; margin: 0 auto; padding: 28px 18px 60px; }
-  header { margin-bottom: 18px; }
-  .brand { display: flex; align-items: center; gap: 14px; }
-  .logo {
-    width: 48px; height: 48px; border-radius: 14px;
-    background: linear-gradient(135deg, #4f46e5, #0ea5e9);
-    color: #fff; font-weight: 800; font-size: 22px;
-    display: grid; place-items: center;
-    box-shadow: 0 8px 20px rgba(79, 70, 229, 0.35);
-  }
-  h1 { margin: 0; font-size: 24px; letter-spacing: -0.02em; }
-  .sub { margin: 2px 0 0; color: var(--muted); font-size: 13.5px; }
+TEMPLATES_DIR = BASE_DIR / "templates"
 
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow);
-    padding: 18px;
-    margin-bottom: 16px;
-  }
-  .hidden { display: none !important; }
 
-  .search-row { display: flex; gap: 10px; }
-  .search-row input[type="text"] {
-    flex: 1; min-width: 0;
-    font-size: 15.5px; padding: 13px 15px;
-    border: 1.5px solid var(--border); border-radius: 12px;
-    outline: none; background: #f8fafc; color: var(--text);
-    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
-  }
-  .search-row input[type="text"]:focus {
-    border-color: var(--accent); background: #fff;
-    box-shadow: 0 0 0 4px rgba(79, 70, 229, 0.12);
-  }
-  .btn {
-    border: none; cursor: pointer; font-weight: 600; font-size: 14.5px;
-    padding: 12px 20px; border-radius: 12px;
-    background: linear-gradient(135deg, var(--accent), #6366f1);
-    color: #fff; transition: transform 0.08s, filter 0.15s, opacity 0.15s;
-    white-space: nowrap;
-  }
-  .btn:hover { filter: brightness(1.06); }
-  .btn:active { transform: translateY(1px); }
-  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-  .btn.secondary {
-    background: var(--accent-soft); color: var(--accent-dark);
-    border: 1px solid #c7d2fe; padding: 9px 14px; font-size: 13.5px;
-  }
-  .btn.secondary:hover { background: #e0e7ff; }
+def _load_template(name: str) -> str:
+    return (TEMPLATES_DIR / name).read_text(encoding="utf-8")
 
-  .options-row {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
-    margin-top: 13px; padding-top: 13px; border-top: 1px dashed var(--border);
-    color: var(--muted); font-size: 13px;
-  }
-  .options-row label { display: inline-flex; align-items: center; gap: 7px; }
-  .options-row input[type="number"] {
-    width: 82px; padding: 6px 8px; border: 1px solid var(--border);
-    border-radius: 8px; font-size: 13px; color: var(--text); background: #f8fafc;
-  }
-  .samples { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-left: auto; }
-  .chip {
-    border: 1px solid var(--border); background: #f8fafc; color: #334155;
-    font-size: 12px; padding: 5px 10px; border-radius: 999px; cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
-  }
-  .chip:hover { background: var(--accent-soft); border-color: #c7d2fe; color: var(--accent-dark); }
 
-  .upload-card { border-style: dashed; border-width: 1.5px; }
-  .upload-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 10px; }
-  .upload-title { font-weight: 700; font-size: 14.5px; }
-  .upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  input[type="file"] {
-    flex: 1; min-width: 220px; font-size: 13px; color: var(--muted);
-    padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px;
-    background: #f8fafc; max-width: 100%;
-  }
-  input[type="file"]::file-selector-button {
-    border: none; border-radius: 8px; padding: 7px 12px; margin-right: 10px;
-    background: var(--accent-soft); color: var(--accent-dark); font-weight: 600;
-    cursor: pointer;
-  }
+INDEX_HTML = _load_template("index.html").replace("__MARKDOWN_JS__", MARKDOWN_JS)
 
-  .loading { display: flex; align-items: center; gap: 14px; }
-  .spinner {
-    width: 30px; height: 30px; border-radius: 50%;
-    border: 3.5px solid #e0e7ff; border-top-color: var(--accent);
-    animation: spin 0.8s linear infinite; flex: 0 0 auto;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .muted { color: var(--muted); font-size: 13px; }
-
-  .error {
-    border-color: #fecaca; background: #fef2f2; color: #991b1b;
-    font-size: 14px; white-space: pre-wrap; word-break: break-word;
-  }
-
-  .result-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; justify-content: space-between; }
-  .stats { display: flex; flex-wrap: wrap; gap: 10px; }
-  .stat {
-    background: #f8fafc; border: 1px solid var(--border); border-radius: 12px;
-    padding: 8px 14px; display: flex; flex-direction: column; min-width: 92px;
-  }
-  .stat-num { font-size: 18px; font-weight: 700; color: var(--text); line-height: 1.2; }
-  .stat span:last-child { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-
-  .tabs-card { padding: 0; overflow: hidden; }
-  .tabs {
-    display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 12px 0;
-    border-bottom: 1px solid var(--border); background: #f8fafc;
-  }
-  .tab {
-    border: 1px solid transparent; border-bottom: none;
-    background: transparent; color: var(--muted); font-weight: 600; font-size: 13.5px;
-    padding: 10px 15px; border-radius: 10px 10px 0 0; cursor: pointer;
-  }
-  .tab:hover { color: var(--text); }
-  .tab.active {
-    background: #fff; color: var(--accent-dark);
-    border-color: var(--border); position: relative; top: 1px;
-  }
-  .tab-panel { padding: 20px 22px; }
-  .raw {
-    margin: 0; font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
-    font-size: 12.5px; line-height: 1.55; white-space: pre-wrap;
-    word-break: break-word; max-height: 70vh; overflow: auto;
-    background: #0f172a; color: #e2e8f0; border-radius: 0;
-  }
-  #panel-md, #panel-json { padding: 18px 20px; }
-
-  .md-body { font-size: 14.5px; overflow-wrap: anywhere; }
-  .md-body h1 { font-size: 23px; margin: 0 0 4px; letter-spacing: -0.02em; }
-  .md-body h2 {
-    font-size: 18px; margin: 26px 0 12px; padding-bottom: 7px;
-    border-bottom: 1px solid var(--border);
-  }
-  .md-body h3 {
-    font-size: 15.5px; margin: 24px 0 8px; padding: 10px 12px;
-    background: var(--accent-soft); border-left: 4px solid var(--accent);
-    border-radius: 8px; word-break: break-word;
-  }
-  .md-body h4 { font-size: 13px; margin: 16px 0 6px; color: var(--accent-dark); text-transform: uppercase; letter-spacing: 0.05em; }
-  .md-body p { margin: 8px 0; }
-  .md-body a { color: var(--accent-dark); word-break: break-all; }
-  .md-body img { border-radius: 10px; border: 1px solid var(--border); background: #f8fafc; }
-  .md-body figure { display: inline-block; margin: 0 10px 10px 0; vertical-align: top; }
-  .md-body figure img { max-height: 170px; max-width: 250px; object-fit: cover; display: block; }
-  .md-body li img { max-height: 92px; max-width: 160px; object-fit: cover; vertical-align: middle; margin: 4px 0; display: block; }
-  .md-body ul, .md-body ol { margin: 8px 0; padding-left: 22px; }
-  .md-body li { margin: 5px 0; }
-  .md-body blockquote {
-    margin: 10px 0; padding: 8px 14px; border-left: 4px solid #94a3b8;
-    background: #f8fafc; border-radius: 0 8px 8px 0; color: #334155;
-  }
-  .md-body code {
-    background: #eef2ff; color: #3730a3; padding: 1px 5px;
-    border-radius: 5px; font-size: 0.9em;
-    font-family: ui-monospace, Consolas, monospace;
-  }
-  .md-body pre {
-    background: #0f172a; color: #e2e8f0; padding: 14px;
-    border-radius: 10px; overflow: auto; font-size: 12.5px;
-  }
-  .md-body pre code { background: transparent; color: inherit; padding: 0; }
-  .md-body hr { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
-  .md-body em { color: var(--muted); }
-  .md-body .img-link { display: inline-block; }
-  .md-body .table-wrap { overflow-x: auto; margin: 12px 0; }
-  .md-body table { border-collapse: collapse; width: 100%; font-size: 13px; }
-  .md-body th, .md-body td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; vertical-align: top; }
-  .md-body thead th { background: #f1f5f9; font-weight: 600; }
-
-  .saved-card { font-size: 13px; }
-  .saved-title { font-weight: 700; margin-bottom: 8px; }
-  .saved-row { display: flex; align-items: center; gap: 9px; margin: 6px 0; }
-  .tag {
-    font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em;
-    padding: 3px 8px; border-radius: 6px; flex: 0 0 auto;
-  }
-  .tag.md { background: #dcfce7; color: #166534; }
-  .tag.json { background: #e0e7ff; color: #3730a3; }
-  .saved-row code {
-    font-family: ui-monospace, Consolas, monospace; font-size: 12px;
-    color: #334155; background: #f8fafc; border: 1px solid var(--border);
-    padding: 4px 8px; border-radius: 7px; word-break: break-all; flex: 1; min-width: 0;
-  }
-  a.btn { text-decoration: none; display: inline-block; text-align: center; }
-  .saved-list { display: flex; flex-direction: column; gap: 8px; }
-  .saved-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 9px 12px; border: 1px solid var(--border); border-radius: 10px;
-    background: #f8fafc;
-  }
-  .saved-item-meta { min-width: 0; }
-  .saved-item-title { font-weight: 600; font-size: 13.5px; color: var(--text); word-break: break-word; }
-  .saved-item .muted { font-size: 12px; }
-  .saved-item a.btn { flex: 0 0 auto; padding: 7px 12px; font-size: 12.5px; }
-
-  @media (max-width: 640px) {
-    .app { padding: 16px 12px 40px; }
-    .search-row { flex-direction: column; }
-    .samples { margin-left: 0; }
-    .tab-panel { padding: 14px; }
-  }
-</style>
-</head>
-<body>
-<div class="app">
-  <header>
-    <div class="brand">
-      <div class="logo">R</div>
-      <div>
-        <h1>Research Engine</h1>
-        <p class="sub">Search topic, paste a URL, or upload files → Markdown preview + JSON + AI Analysis</p>
-      </div>
-    </div>
-  </header>
-
-  <form id="searchForm" class="card search-card" autocomplete="off">
-    <div class="search-row">
-      <input id="query" type="text" placeholder="Search topic ya question likho... ya direct URL paste karo (YouTube / PDF / webpage)" autofocus>
-      <button id="searchBtn" class="btn" type="submit">Search</button>
-    </div>
-    <div class="options-row">
-      <label>Max pages <input id="maxPages" type="number" min="1" max="10" value="5"></label>
-      <label>Max images <input id="maxImages" type="number" min="1" max="20" value="5"></label>
-      <label>Max chars/article <input id="maxChars" type="number" min="0" max="500000" step="1000" value="15000" title="0 = unlimited"></label>
-      <div class="samples">
-        <span>Try:</span>
-        <button type="button" class="chip" data-q="ISRO Gaganyaan latest mission update">ISRO Gaganyaan</button>
-        <button type="button" class="chip" data-q="FastAPI vs Django 2026">FastAPI vs Django</button>
-        <button type="button" class="chip" data-q="AI agents latest news">AI agents news</button>
-      </div>
-    </div>
-  </form>
-
-  <div class="card upload-card">
-    <div class="upload-head">
-      <span class="upload-title">Ya direct file upload karo</span>
-      <span class="muted">PDF, DOCX, PPTX, XLSX/XLS, CSV, JSON, XML, HTML, TXT, MD, EPUB, ZIP, IPYNB, RSS, MSG, images, audio — MarkItDown se convert honge</span>
-    </div>
-    <div class="upload-row">
-      <input type="file" id="fileInput" multiple accept=".pdf,.docx,.pptx,.xlsx,.xls,.csv,.json,.xml,.html,.htm,.txt,.md,.epub,.zip,.ipynb,.rss,.msg,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tif,.tiff,.mp3,.wav,.m4a,.ogg,.flac">
-      <button id="uploadBtn" class="btn" type="button">Upload &amp; Convert</button>
-    </div>
-    <div class="muted" style="margin-top:9px;">URL bhi daal sakte ho — search box me YouTube / PDF / docs / webpage ka direct link paste karke Search dabao.</div>
-  </div>
-
-  <div id="loading" class="card loading hidden">
-    <div class="spinner"></div>
-    <div>
-      <strong id="loadingTitle">Searching &amp; scraping...</strong>
-      <div class="muted" id="loadingText"></div>
-    </div>
-  </div>
-
-  <div id="errorBox" class="card error hidden"></div>
-
-  <section id="result" class="hidden">
-    <div class="card result-head">
-      <div class="stats">
-        <div class="stat"><span class="stat-num" id="statArticles">0</span><span>Articles</span></div>
-        <div class="stat"><span class="stat-num" id="statImages">0</span><span>Direct images</span></div>
-        <div class="stat"><span class="stat-num" id="statChars">0</span><span>Content chars</span></div>
-        <div class="stat"><span class="stat-num" id="statTime">0s</span><span>Time taken</span></div>
-      </div>
-      <div class="actions">
-        <button id="dlMd" class="btn secondary" type="button">Download .md</button>
-        <button id="dlJson" class="btn secondary" type="button">Download .json</button>
-        <button id="dlAi" class="btn secondary" type="button">Download AI .md</button>
-      </div>
-    </div>
-
-    <div class="card tabs-card">
-      <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="preview" type="button">Markdown Preview</button>
-        <button class="tab" data-tab="ai" type="button">AI Analysis</button>
-        <button class="tab" data-tab="md" type="button">Markdown Source</button>
-        <button class="tab" data-tab="json" type="button">JSON Response</button>
-      </div>
-      <div id="panel-preview" class="tab-panel md-body"></div>
-      <div id="panel-ai" class="tab-panel md-body hidden"></div>
-      <pre id="panel-md" class="tab-panel raw hidden"></pre>
-      <pre id="panel-json" class="tab-panel raw hidden"></pre>
-    </div>
-
-    <div class="card saved-card">
-      <div class="saved-title">Saved files (results/ folder)</div>
-      <div class="saved-row"><span class="tag md">MD</span><code id="pathMd"></code><a id="previewMd" class="btn secondary" href="#" target="_blank" rel="noopener">Open Preview ↗</a></div>
-      <div class="saved-row"><span class="tag json">JSON</span><code id="pathJson"></code></div>
-      <div class="saved-row"><span class="tag md">AI</span><code id="pathAi">AI analysis pending...</code></div>
-    </div>
-  </section>
-
-  <div class="card saved-list-card">
-    <div class="saved-title">Saved Markdown Previews <span class="muted">— results/ folder</span></div>
-    <div id="savedList" class="saved-list"><div class="muted">Loading...</div></div>
-  </div>
-</div>
-
-<script>
-(function () {
-  'use strict';
-
-  var state = {
-    md: '',
-    json: '',
-    query: '',
-    analysis: '',
-    aiFilename: '',
-    filenames: { md: 'result.md', json: 'result.json' }
-  };
-
-  function $(id) { return document.getElementById(id); }
-
-__MARKDOWN_JS__
-
-  // ---------- UI helpers ----------
-  function setTab(name) {
-    var tabs = document.querySelectorAll('.tab');
-    for (var i = 0; i < tabs.length; i++) {
-      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === name);
-    }
-    $('panel-preview').classList.toggle('hidden', name !== 'preview');
-    $('panel-ai').classList.toggle('hidden', name !== 'ai');
-    $('panel-md').classList.toggle('hidden', name !== 'md');
-    $('panel-json').classList.toggle('hidden', name !== 'json');
-  }
-
-  function showLoading(queryText, titleText) {
-    $('loadingTitle').textContent = titleText || 'Searching & scraping...';
-    $('loadingText').textContent = queryText;
-    $('loading').classList.remove('hidden');
-  }
-
-  function isDirectUrl(text) {
-    var t = (text || '').trim();
-    if (!t || /\s/.test(t)) return false;
-    return (
-      /^https?:\/\/\S+$/i.test(t) ||
-      /^www\.\S+\.\S+/i.test(t) ||
-      /^youtu\.be\/\S+/i.test(t) ||
-      /^(www\.|m\.)?(youtube\.com)\/\S+/i.test(t)
-    );
-  }
-  function hideLoading() { $('loading').classList.add('hidden'); }
-
-  function showError(msg) {
-    $('errorBox').textContent = msg;
-    $('errorBox').classList.remove('hidden');
-  }
-  function hideError() { $('errorBox').classList.add('hidden'); }
-
-  function setBusy(busy) {
-    $('searchBtn').disabled = busy;
-    $('searchBtn').textContent = busy ? 'Searching...' : 'Search';
-  }
-
-  function download(filename, content, mime) {
-    if (!content) return;
-    var blob = new Blob([content], { type: mime + ';charset=utf-8' });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-  }
-
-  // ---------- Result rendering ----------
-  function renderResult(res, elapsedMs) {
-    var data = res.data || {};
-    var md = res.markdown || '';
-    var jsonText = JSON.stringify(data, null, 2);
-
-    state.md = md;
-    state.json = jsonText;
-    state.query = data.query || '';
-    state.analysis = '';
-    state.aiFilename = '';
-    if (res.filenames) state.filenames = res.filenames;
-
-    var articles = data.articles || [];
-    var images = data.direct_images || [];
-    var chars = 0;
-    for (var i = 0; i < articles.length; i++) {
-      chars += (articles[i].content || '').length;
-    }
-
-    $('statArticles').textContent = articles.length;
-    $('statImages').textContent = images.length;
-    $('statChars').textContent = chars.toLocaleString();
-    $('statTime').textContent = (elapsedMs / 1000).toFixed(1) + 's';
-
-    $('panel-preview').innerHTML = renderMarkdown(md);
-    $('panel-md').textContent = md;
-    $('panel-json').textContent = jsonText;
-
-    var files = res.files || {};
-    $('pathMd').textContent = files.md || '';
-    $('pathJson').textContent = files.json || '';
-    $('pathAi').textContent = 'AI analysis pending...';
-    var aiMsg = chars > 20000
-      ? 'Long content (' + chars.toLocaleString() + ' chars) — chunked Groq analysis chal raha hai, thoda time lagega...'
-      : 'Groq AI se research data analyse ho raha hai... thoda wait karo (10-20 sec).';
-    $('panel-ai').innerHTML = '';
-    var aiPending = document.createElement('p');
-    aiPending.className = 'muted';
-    aiPending.textContent = aiMsg;
-    $('panel-ai').appendChild(aiPending);
-
-    var previewLink = $('previewMd');
-    if (state.filenames.md) {
-      previewLink.href = '/preview/' + encodeURIComponent(state.filenames.md);
-      previewLink.classList.remove('hidden');
-    } else {
-      previewLink.classList.add('hidden');
-    }
-
-    $('result').classList.remove('hidden');
-    setTab('preview');
-    $('result').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    loadSavedResults();
-    runAiAnalysis();
-  }
-
-  // ---------- Groq AI analysis ----------
-  async function runAiAnalysis() {
-    var panel = $('panel-ai');
-    var jsonFile = state.filenames.json || '';
-    if (!jsonFile) return;
-    try {
-      var resp = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ json_file: jsonFile, query: state.query })
-      });
-      var body = await resp.json().catch(function () { return null; });
-      if (!resp.ok) {
-        throw new Error((body && body.error) || ('Groq error ' + resp.status));
-      }
-      state.analysis = body.markdown || body.analysis || '';
-      state.aiFilename = (body.filenames || {}).ai || '';
-      panel.innerHTML = renderMarkdown(state.analysis);
-      $('pathAi').textContent = (body.files || {}).ai || '';
-      loadSavedResults();
-    } catch (err) {
-      panel.innerHTML = '';
-      var p = document.createElement('p');
-      p.className = 'muted';
-      p.textContent = 'AI analysis available nahi: ' + (err && err.message ? err.message : String(err));
-      panel.appendChild(p);
-      $('pathAi').textContent = 'AI analysis failed';
-    }
-  }
-
-  // ---------- Saved results list ----------
-  async function loadSavedResults() {
-    var list = $('savedList');
-    try {
-      var resp = await fetch('/api/results');
-      if (!resp.ok) return;
-      var body = await resp.json();
-      var items = (body && body.results) || [];
-      list.innerHTML = '';
-      if (!items.length) {
-        var empty = document.createElement('div');
-        empty.className = 'muted';
-        empty.textContent = 'Abhi koi saved result nahi. Search karke dekho.';
-        list.appendChild(empty);
-        return;
-      }
-      for (var i = 0; i < items.length; i++) {
-        var item = items[i];
-        var row = document.createElement('div');
-        row.className = 'saved-item';
-
-        var meta = document.createElement('div');
-        meta.className = 'saved-item-meta';
-        var titleEl = document.createElement('div');
-        titleEl.className = 'saved-item-title';
-        titleEl.textContent = item.title || item.name;
-        var sub = document.createElement('div');
-        sub.className = 'muted';
-        sub.textContent = item.modified + ' · ' + item.name;
-        meta.appendChild(titleEl);
-        meta.appendChild(sub);
-
-        var link = document.createElement('a');
-        link.className = 'btn secondary';
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.href = '/preview/' + encodeURIComponent(item.name);
-        link.textContent = 'Preview ↗';
-
-        row.appendChild(meta);
-        row.appendChild(link);
-        list.appendChild(row);
-      }
-    } catch (e) {
-      list.innerHTML = '';
-      var err = document.createElement('div');
-      err.className = 'muted';
-      err.textContent = 'Saved results load nahi ho paaye.';
-      list.appendChild(err);
-    }
-  }
-
-  // ---------- Events ----------
-  $('searchForm').addEventListener('submit', async function (e) {
-    e.preventDefault();
-    var query = $('query').value.trim();
-    if (!query) {
-      showError('Query khali hai - kuch topic likho ya URL paste karo.');
-      $('query').focus();
-      return;
-    }
-    var maxPages = parseInt($('maxPages').value, 10) || 5;
-    var maxImages = parseInt($('maxImages').value, 10) || 5;
-    var maxChars = parseInt($('maxChars').value, 10);
-    if (isNaN(maxChars)) maxChars = 15000;
-
-    var urlMode = isDirectUrl(query);
-    if (urlMode && !/^https?:\/\//i.test(query)) {
-      query = 'https://' + query;
-    }
-
-    hideError();
-    $('result').classList.add('hidden');
-    showLoading(
-      urlMode ? 'URL: ' + query : 'Query: ' + query,
-      urlMode ? 'Fetching URL & converting...' : 'Searching & scraping...'
-    );
-    setBusy(true);
-    var t0 = performance.now();
-
-    try {
-      var endpoint = urlMode ? '/api/url' : '/api/search';
-      var requestBody = urlMode
-        ? { url: query, max_chars: maxChars }
-        : { query: query, max_pages: maxPages, max_images: maxImages, max_chars: maxChars };
-      var resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      });
-      var body = await resp.json().catch(function () { return null; });
-      if (!resp.ok) {
-        throw new Error((body && body.error) || ('Server error: ' + resp.status));
-      }
-      renderResult(body, performance.now() - t0);
-    } catch (err) {
-      showError((urlMode ? 'URL fetch failed: ' : 'Search failed: ') + (err && err.message ? err.message : String(err)));
-    } finally {
-      hideLoading();
-      setBusy(false);
-    }
-  });
-
-  // ---------- File upload (MarkItDown) ----------
-  function readFileAsBase64(file) {
-    return new Promise(function (resolve, reject) {
-      var reader = new FileReader();
-      reader.onload = function () { resolve(String(reader.result || '')); };
-      reader.onerror = function () { reject(new Error('File read failed: ' + file.name)); };
-      reader.readAsDataURL(file);
-    });
-  }
-
-  $('uploadBtn').addEventListener('click', async function () {
-    var input = $('fileInput');
-    var files = Array.prototype.slice.call(input.files || []);
-    if (!files.length) {
-      showError('Pehle koi file select karo.');
-      return;
-    }
-    var maxChars = parseInt($('maxChars').value, 10);
-    if (isNaN(maxChars)) maxChars = 15000;
-    hideError();
-    $('result').classList.add('hidden');
-    showLoading(
-      files.map(function (f) { return f.name; }).join(', '),
-      'Converting files with MarkItDown...'
-    );
-    setBusy(true);
-    $('uploadBtn').disabled = true;
-    var t0 = performance.now();
-    try {
-      var payloadFiles = [];
-      for (var i = 0; i < files.length; i++) {
-        var dataUrl = await readFileAsBase64(files[i]);
-        payloadFiles.push({ name: files[i].name, data: dataUrl });
-      }
-      var resp = await fetch('/api/files', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: payloadFiles, max_chars: maxChars })
-      });
-      var body = await resp.json().catch(function () { return null; });
-      if (!resp.ok) {
-        throw new Error((body && body.error) || ('Server error: ' + resp.status));
-      }
-      renderResult(body, performance.now() - t0);
-      if (body.errors && body.errors.length) {
-        showError('Kuch files skip hui: ' + body.errors.join('; '));
-      }
-      input.value = '';
-    } catch (err) {
-      showError('File convert failed: ' + (err && err.message ? err.message : String(err)));
-    } finally {
-      hideLoading();
-      setBusy(false);
-      $('uploadBtn').disabled = false;
-    }
-  });
-
-  var tabs = document.querySelectorAll('.tab');
-  for (var ti = 0; ti < tabs.length; ti++) {
-    (function (btn) {
-      btn.addEventListener('click', function () { setTab(btn.getAttribute('data-tab')); });
-    })(tabs[ti]);
-  }
-
-  var chips = document.querySelectorAll('.chip');
-  for (var ci = 0; ci < chips.length; ci++) {
-    (function (chip) {
-      chip.addEventListener('click', function () {
-        $('query').value = chip.getAttribute('data-q');
-        $('query').focus();
-      });
-    })(chips[ci]);
-  }
-
-  $('dlMd').addEventListener('click', function () {
-    download(state.filenames.md || 'result.md', state.md, 'text/markdown');
-  });
-  $('dlJson').addEventListener('click', function () {
-    download(state.filenames.json || 'result.json', state.json, 'application/json');
-  });
-  $('dlAi').addEventListener('click', function () {
-    download(state.aiFilename || 'analysis.md', state.analysis, 'text/markdown');
-  });
-
-  loadSavedResults();
-})();
-</script>
-</body>
-</html>
-"""
-
-INDEX_HTML = INDEX_HTML.replace("__MARKDOWN_JS__", MARKDOWN_JS)
-
-PREVIEW_HTML = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Research Preview</title>
-<style>
-  :root {
-    --bg: #f1f5f9;
-    --card: #ffffff;
-    --text: #0f172a;
-    --muted: #64748b;
-    --border: #e2e8f0;
-    --accent: #4f46e5;
-    --accent-dark: #4338ca;
-    --accent-soft: #eef2ff;
-    --radius: 16px;
-    --shadow: 0 6px 24px rgba(15, 23, 42, 0.07);
-  }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  html, body { margin: 0; padding: 0; }
-  body {
-    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
-    background:
-      radial-gradient(900px 400px at 10% -10%, #e0e7ff 0%, transparent 60%),
-      radial-gradient(800px 400px at 100% 0%, #ccfbf1 0%, transparent 55%),
-      var(--bg);
-    color: var(--text);
-    min-height: 100vh;
-    line-height: 1.6;
-  }
-  .topbar {
-    position: sticky; top: 0; z-index: 20;
-    background: rgba(255, 255, 255, 0.9);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border);
-  }
-  .topbar-inner {
-    max-width: 960px; margin: 0 auto; padding: 10px 16px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  }
-  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
-  .logo {
-    width: 38px; height: 38px; border-radius: 11px; flex: 0 0 auto;
-    background: linear-gradient(135deg, #4f46e5, #0ea5e9);
-    color: #fff; font-weight: 800; font-size: 18px;
-    display: grid; place-items: center;
-    box-shadow: 0 6px 16px rgba(79, 70, 229, 0.3);
-  }
-  .brand-title { font-weight: 700; font-size: 15px; line-height: 1.2; }
-  .brand-file {
-    font-size: 12px; color: var(--muted);
-    font-family: ui-monospace, Consolas, monospace;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46vw;
-  }
-  .top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  .pbtn {
-    display: inline-block; text-decoration: none; cursor: pointer;
-    font: inherit; font-weight: 600; font-size: 13px;
-    padding: 8px 13px; border-radius: 10px;
-    border: 1px solid #c7d2fe; background: var(--accent-soft); color: var(--accent-dark);
-  }
-  .pbtn:hover { background: #e0e7ff; }
-  .pbtn.primary { border-color: transparent; background: linear-gradient(135deg, var(--accent), #6366f1); color: #fff; }
-
-  .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 70px; }
-  .toc-card, .doc-card {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: var(--radius); box-shadow: var(--shadow);
-  }
-  .toc-card { padding: 12px 18px; margin-bottom: 16px; }
-  .toc-card summary {
-    cursor: pointer; font-weight: 700; font-size: 13px;
-    color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;
-  }
-  .toc-list { display: flex; flex-direction: column; gap: 3px; margin-top: 10px; }
-  .toc-list a {
-    text-decoration: none; color: #334155; padding: 3px 0;
-    border-radius: 6px; font-size: 13.5px;
-  }
-  .toc-list a:hover { color: var(--accent-dark); }
-  .toc-list a.toc-h2 { font-weight: 600; }
-  .toc-list a.toc-h3 { padding-left: 16px; color: var(--muted); }
-
-  .doc-card { padding: 28px 32px 36px; }
-  .md-body { font-size: 15px; overflow-wrap: anywhere; }
-  .md-body h1 { font-size: 28px; margin: 0 0 4px; letter-spacing: -0.02em; line-height: 1.25; }
-  .md-body h2 {
-    font-size: 20px; margin: 32px 0 14px; padding-bottom: 8px;
-    border-bottom: 2px solid var(--border);
-  }
-  .md-body h3 {
-    font-size: 16px; margin: 28px 0 10px; padding: 11px 14px;
-    background: var(--accent-soft); border-left: 4px solid var(--accent);
-    border-radius: 8px; word-break: break-word; line-height: 1.4;
-  }
-  .md-body h4 {
-    font-size: 12.5px; margin: 18px 0 6px; color: var(--accent-dark);
-    text-transform: uppercase; letter-spacing: 0.06em;
-  }
-  .md-body p { margin: 9px 0; line-height: 1.75; }
-  .md-body a { color: var(--accent-dark); word-break: break-all; }
-  .md-body img {
-    border-radius: 10px; border: 1px solid var(--border);
-    background: #f8fafc; transition: transform 0.12s;
-  }
-  .md-body a.img-link:hover img { transform: scale(1.02); }
-  .md-body figure { display: inline-block; margin: 0 12px 12px 0; vertical-align: top; }
-  .md-body figure img { max-height: 190px; max-width: 280px; object-fit: cover; display: block; }
-  .md-body li img { max-height: 100px; max-width: 170px; object-fit: cover; vertical-align: middle; margin: 4px 0; display: block; }
-  .md-body ul, .md-body ol { margin: 8px 0; padding-left: 24px; }
-  .md-body li { margin: 6px 0; line-height: 1.65; }
-  .md-body blockquote {
-    margin: 12px 0; padding: 10px 16px; border-left: 4px solid #94a3b8;
-    background: #f8fafc; border-radius: 0 8px 8px 0; color: #334155;
-  }
-  .md-body blockquote p { margin: 4px 0; }
-  .md-body code {
-    background: #eef2ff; color: #3730a3; padding: 1px 5px;
-    border-radius: 5px; font-size: 0.9em;
-    font-family: ui-monospace, Consolas, monospace;
-  }
-  .md-body pre {
-    background: #0f172a; color: #e2e8f0; padding: 16px;
-    border-radius: 10px; overflow: auto; font-size: 13px;
-  }
-  .md-body pre code { background: transparent; color: inherit; padding: 0; }
-  .md-body hr { border: none; border-top: 1px solid var(--border); margin: 22px 0; }
-  .md-body em { color: var(--muted); }
-  .md-body .img-link { display: inline-block; }
-  .md-body .table-wrap { overflow-x: auto; margin: 14px 0; }
-  .md-body table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
-  .md-body th, .md-body td { border: 1px solid var(--border); padding: 8px 11px; text-align: left; vertical-align: top; }
-  .md-body thead th { background: #f1f5f9; font-weight: 600; }
-  .hidden { display: none !important; }
-
-  @media (max-width: 640px) {
-    .doc-card { padding: 18px 15px 26px; }
-    .md-body h1 { font-size: 23px; }
-    .brand-file { max-width: 60vw; }
-  }
-  @media print {
-    body { background: #fff; }
-    .topbar, .toc-card { display: none; }
-    .wrap { max-width: none; padding: 0; }
-    .doc-card { border: none; box-shadow: none; padding: 0; }
-    .md-body a { color: inherit; text-decoration: none; }
-  }
-</style>
-</head>
-<body>
-<div class="topbar">
-  <div class="topbar-inner">
-    <div class="brand">
-      <div class="logo">R</div>
-      <div>
-        <div class="brand-title">Research Preview</div>
-        <div class="brand-file">__FILENAME__</div>
-      </div>
-    </div>
-    <div class="top-actions">
-      <a class="pbtn" href="/">← Back to GUI</a>
-      <button class="pbtn primary" type="button" onclick="window.print()">Print / Save PDF</button>
-    </div>
-  </div>
-</div>
-<div class="wrap">
-  <details id="tocCard" class="toc-card" open>
-    <summary>Contents</summary>
-    <nav id="tocList" class="toc-list"></nav>
-  </details>
-  <article id="content" class="md-body doc-card"></article>
-</div>
-<script>
-__MARKDOWN_JS__
-(function () {
-  'use strict';
-  var md = __MARKDOWN_DATA__;
-  var content = document.getElementById('content');
-  content.innerHTML = renderMarkdown(md);
-
-  var headings = content.querySelectorAll('h2, h3');
-  var tocList = document.getElementById('tocList');
-  for (var i = 0; i < headings.length; i++) {
-    var h = headings[i];
-    var id = 'sec-' + i;
-    h.id = id;
-    var a = document.createElement('a');
-    a.href = '#' + id;
-    a.textContent = h.textContent;
-    a.className = h.tagName === 'H3' ? 'toc-h3' : 'toc-h2';
-    tocList.appendChild(a);
-  }
-  if (!headings.length) {
-    document.getElementById('tocCard').classList.add('hidden');
-  }
-
-  var h1 = content.querySelector('h1');
-  document.title = (h1 ? h1.textContent : __TITLE_JSON__) + ' - Research Preview';
-})();
-</script>
-</body>
-</html>
-"""
+PREVIEW_HTML = _load_template("preview.html")
 
 
 # ---------------------------------------------------------------- main
